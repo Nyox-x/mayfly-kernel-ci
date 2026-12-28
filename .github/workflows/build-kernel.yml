@@ -149,7 +149,7 @@ jobs:
               patch -p1 < ../patches/stat_vfs_statx_lts.patch
               rm -f fs/stat.c.rej
             fi
-            LEFTOVERS="$(find . -name '*.rej')"
+            LEFTOVERS="$(git ls-files --others -- '*.rej')"
             if [ -n "$LEFTOVERS" ]; then
               echo "::error::Unexpected SUSFS patch rejects: $LEFTOVERS" >&2
               for r in $LEFTOVERS; do
