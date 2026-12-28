@@ -257,7 +257,7 @@ jobs:
           ls -lh out/arch/arm64/boot/Image out/Module.symvers
           strings out/arch/arm64/boot/Image | grep -m 1 '^Linux version [0-9]' || true
 
-      - name: Run KMI ABI Gate (vs in-tree android/abi_gki_aarch64.xml)
+      - name: Run KMI ABI Gate (vs real mayfly DerpFest 17 vendor_dlkm KMI baseline)
         run: |
           set -euo pipefail
           mkdir -p build-reports
@@ -267,7 +267,7 @@ jobs:
           fi
           python3 scripts/abi_gate.py \
             --symvers kernel/out/Module.symvers \
-            --stock-xml kernel/android/abi_gki_aarch64.xml \
+            --stock-symvers configs/mayfly_derpfest17_kmi.symvers \
             --report build-reports/abi-gate.txt \
             "${EXTRA_ARGS[@]}"
 

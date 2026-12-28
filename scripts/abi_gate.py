@@ -13,11 +13,14 @@ import sys
 
 def load_symvers(path: str) -> dict[str, int]:
     if not os.path.isfile(path):
-        sys.exit(f"ERROR: Module.symvers not found at {path}")
+        sys.exit(f"ERROR: symvers file not found at {path}")
     syms: dict[str, int] = {}
     with open(path, encoding="utf-8", errors="replace") as f:
         for line in f:
-            parts = line.rstrip("\n").split("\t")
+            s = line.strip()
+            if not s or s.startswith("#"):
+                continue
+            parts = s.split("\t")
             if len(parts) >= 2 and parts[0].startswith("0x"):
                 syms[parts[1]] = int(parts[0], 16)
     return syms
@@ -46,16 +49,23 @@ def load_stock_xml(path: str) -> dict[str, int]:
 def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--symvers", required=True)
-    ap.add_argument("--stock-xml", required=True)
+    grp = ap.add_mutually_exclusive_group(required=True)
+    grp.add_argument("--stock-xml", help="libabigail XML baseline")
+    grp.add_argument("--stock-symvers", help="Module.symvers / extracted vendor_dlkm CRC baseline")
     ap.add_argument("--report", required=True)
     ap.add_argument("--warn-only", action="store_true")
     args = ap.parse_args()
 
     ours = load_symvers(args.symvers)
-    stock = load_stock_xml(args.stock_xml)
+    if args.stock_symvers:
+        stock = load_symvers(args.stock_symvers)
+        baseline_label = f"symvers ({args.stock_symvers})"
+    else:
+        stock = load_stock_xml(args.stock_xml)
+        baseline_label = f"xml ({args.stock_xml})"
 
     if not stock:
-        sys.exit(f"ERROR: parsed 0 symbols from {args.stock_xml}")
+        sys.exit(f"ERROR: parsed 0 symbols from baseline {baseline_label}")
 
     common = sorted(set(ours.keys()) & set(stock.keys()))
     drifted = [(s, ours[s], stock[s]) for s in common if ours[s] != stock[s]]
@@ -65,11 +75,12 @@ def main() -> None:
     lines = [
         "Xiaomi 12S (mayfly) 5.10 GKI KMI ABI Gate Report",
         "================================================",
-        f"Stock XML symbols:       {len(stock)}",
+        f"Baseline source:         {baseline_label}",
+        f"Baseline symbols:        {len(stock)}",
         f"Built symvers symbols:   {len(ours)}",
         f"Compared symbols:        {len(common)}",
         f"CRC drifted symbols:     {len(drifted)}",
-        f"Missing stock symbols:   {len(missing_from_ours)}",
+        f"Missing baseline syms:   {len(missing_from_ours)}",
         "",
     ]
     if drifted:
