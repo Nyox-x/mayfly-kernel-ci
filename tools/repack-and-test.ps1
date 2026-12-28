@@ -25,7 +25,7 @@
 [CmdletBinding()]
 param(
     [string]$ImagePath,
-    [string]$StockBoot = (Join-Path $PSScriptRoot '..\local_backups\boot_a_orig.img'),
+    [string]$StockBoot,
     [string]$MagiskBoot,
     [switch]$PullStockBoot,
     [string]$PhoneBackupPath = '/data/adb/backup_opt_20261202/boot_a_5.10.269_20261206.img',
@@ -51,6 +51,9 @@ function Get-Sha256 {
 }
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
+if (-not $StockBoot) {
+    $StockBoot = Join-Path $repoRoot 'local_backups\boot_a_orig.img'
+}
 $backupDir = Join-Path $repoRoot 'local_backups'
 $outDir = Join-Path $repoRoot 'out'
 New-Item -ItemType Directory -Path $backupDir, $outDir -Force | Out-Null
@@ -191,9 +194,9 @@ if ($BootNow) {
     if ($LASTEXITCODE -ne 0) { throw "fastboot boot failed with exit code $LASTEXITCODE" }
     Write-Host "[+] RAM boot triggered! Wait ~30s and run .\tools\verify-boot.ps1" -ForegroundColor Green
 } else {
-    Write-Host "`nNext step (ZERO-WRITE RAM TEST - does NOT flash any partition):" -ForegroundColor Yellow
-    Write-Host "  1. adb reboot bootloader"
-    Write-Host "  2. fastboot boot `"$outImg`""
+    Write-Host "`nNext step (verify active slot first; note SM8450 ABL may ignore fastboot boot for boot_v4):" -ForegroundColor Yellow
+    Write-Host "  1. Always back up active slot boot_<a|b> first and note active slot (fastboot getvar current-slot)."
+    Write-Host "  2. If rollback is ever needed after flashing boot_b, ALWAYS restore BOTH partition and active slot:"
+    Write-Host "       fastboot flash boot_b `"<backup-boot_b.img>`" && fastboot --set-active=b && fastboot reboot"
     Write-Host "  3. After Android boots, run: .\tools\verify-boot.ps1"
-    Write-Host "  4. If anything fails, hold Power to reboot -> instantly back to AlphaCore v3.1.0."
 }

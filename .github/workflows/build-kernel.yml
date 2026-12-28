@@ -80,24 +80,26 @@ jobs:
             bc bison build-essential cpio curl flex git libelf-dev \
             libssl-dev lld lz4 python3 rsync unzip xz-utils zip
 
-      - name: Cache & fetch AOSP clang-r416183b (exact android12-5.10 GKI compiler)
+      - name: Cache & fetch AOSP clang-r596125 (Clang 22.0.2 matching DerpFest 17 / vendor_dlkm)
         id: clang-cache
         uses: actions/cache@v4
         with:
-          path: ~/toolchain/clang-r416183b
-          key: aosp-clang-r416183b-v1
+          path: ~/toolchain/clang-r596125
+          key: aosp-clang-r596125-v1
 
-      - name: Download AOSP clang-r416183b if cache miss
+      - name: Download AOSP clang-r596125 if cache miss
         if: steps.clang-cache.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
-          mkdir -p ~/toolchain/clang-r416183b
+          mkdir -p ~/toolchain/clang-r596125
           curl -fSL --retry 5 --retry-delay 5 \
-            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/clang-r416183b.tar.gz" \
-            -o /tmp/clang-r416183b.tar.gz
-          tar -xzf /tmp/clang-r416183b.tar.gz -C ~/toolchain/clang-r416183b
-          rm -f /tmp/clang-r416183b.tar.gz
-          ~/toolchain/clang-r416183b/bin/clang --version
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/tags/android-17.0.0_r1/clang-r596125.tar.gz" \
+            -o /tmp/clang-r596125.tar.gz
+          tar -xzf /tmp/clang-r596125.tar.gz -C ~/toolchain/clang-r596125
+          rm -f /tmp/clang-r596125.tar.gz
+          export LD_LIBRARY_PATH="$HOME/toolchain/clang-r596125/lib:$HOME/toolchain/clang-r596125/lib64:${LD_LIBRARY_PATH:-}"
+          ~/toolchain/clang-r596125/bin/clang --version
+          ~/toolchain/clang-r596125/bin/ld.lld --version
 
       - name: Clone LineageOS sm8450 kernel (${{ inputs.kernel_branch }})
         run: |
@@ -165,7 +167,8 @@ jobs:
       - name: Configure kernel (.config + KMI-safe fragments)
         run: |
           set -euo pipefail
-          export PATH="$HOME/toolchain/clang-r416183b/bin:$PATH"
+          export PATH="$HOME/toolchain/clang-r596125/bin:$PATH"
+          export LD_LIBRARY_PATH="$HOME/toolchain/clang-r596125/lib:$HOME/toolchain/clang-r596125/lib64:${LD_LIBRARY_PATH:-}"
           cd kernel
 
           MAKE_ARGS=(
@@ -182,7 +185,8 @@ jobs:
               gki_defconfig \
               vendor/waipio_GKI.config \
               vendor/xiaomi_GKI.config \
-              vendor/mayfly_GKI.config
+              vendor/mayfly_GKI.config \
+              vendor/debugfs.config
           else
             make "${MAKE_ARGS[@]}" gki_defconfig
           fi
@@ -225,7 +229,11 @@ jobs:
           make "${MAKE_ARGS[@]}" olddefconfig
 
           echo "=== Key resolved .config flags ==="
-          grep -E '^CONFIG_(LOCALVERSION|LTO_CLANG|CFI_CLANG|MODVERSIONS|KSU|TCP_CONG_BBR|DEFAULT_TCP_CONG|ZRAM|MI_CHARGER|BQ_FUEL)' out/.config || true
+          grep -E '^CONFIG_(CLANG_VERSION|LOCALVERSION|LTO_CLANG|CFI_CLANG|MODVERSIONS|STACKPROTECTOR_PER_TASK|DEBUG_FS|PAGE_OWNER|KSU|TCP_CONG_BBR|DEFAULT_TCP_CONG|ZRAM|MI_CHARGER|BQ_FUEL)' out/.config || true
+          grep -q '^CONFIG_STACKPROTECTOR_PER_TASK=y$' out/.config || { echo "::error::CONFIG_STACKPROTECTOR_PER_TASK=y is required to match vendor_dlkm modules!" >&2; exit 1; }
+          if [ "${{ inputs.use_mayfly_fragments }}" = "true" ]; then
+            ! grep -q '^CONFIG_DEBUG_FS=y$' out/.config || { echo "::error::CONFIG_DEBUG_FS should be disabled via vendor/debugfs.config!" >&2; exit 1; }
+          fi
 
       - name: Compile 5.10 GKI Image & check Module.symvers
         env:
@@ -233,7 +241,8 @@ jobs:
           KBUILD_BUILD_HOST: build-host
         run: |
           set -euo pipefail
-          export PATH="$HOME/toolchain/clang-r416183b/bin:$PATH"
+          export PATH="$HOME/toolchain/clang-r596125/bin:$PATH"
+          export LD_LIBRARY_PATH="$HOME/toolchain/clang-r596125/lib:$HOME/toolchain/clang-r596125/lib64:${LD_LIBRARY_PATH:-}"
           cd kernel
           make -j"$(nproc)" \
             O=out \
@@ -246,7 +255,7 @@ jobs:
             Image modules
 
           ls -lh out/arch/arm64/boot/Image out/Module.symvers
-          strings out/arch/arm64/boot/Image | grep -m 1 '^Linux version ' || true
+          strings out/arch/arm64/boot/Image | grep -m 1 '^Linux version [0-9]' || true
 
       - name: Run KMI ABI Gate (vs in-tree android/abi_gki_aarch64.xml)
         run: |
@@ -290,7 +299,7 @@ jobs:
             echo "bbr=${{ inputs.enable_bbr }}"
             echo "lto_mode=${{ inputs.lto_mode }}"
             echo "localversion=${{ inputs.custom_localversion }}"
-            echo "banner=$(strings dist/Image | grep -m 1 '^Linux version ' || echo unknown)"
+            echo "banner=$(strings dist/Image | grep -m 1 '^Linux version [0-9]' || echo unknown)"
           } > dist/build-info.txt
 
           (cd dist && sha256sum Image "${AK3_NAME}" > SHA256SUMS.txt)
