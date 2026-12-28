@@ -1,0 +1,305 @@
+name: Build Xiaomi 12S (mayfly) 5.10 GKI Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      kernel_branch:
+        description: "LineageOS android_kernel_xiaomi_sm8450 branch"
+        required: true
+        default: "lineage-24.0"
+        type: string
+      enable_ksu_susfs:
+        description: "Integrate KernelSU-Next (pershoot dev-susfs) + SUSFS (gki-android12-5.10)"
+        required: false
+        default: true
+        type: boolean
+      use_mayfly_fragments:
+        description: "Apply vendor/waipio_GKI + xiaomi_GKI + mayfly_GKI fragments (matches DerpFest/LineageOS)"
+        required: false
+        default: true
+        type: boolean
+      enable_bbr:
+        description: "Enable TCP BBR and set as default congestion control (KMI-safe)"
+        required: false
+        default: true
+        type: boolean
+      lto_mode:
+        description: "Clang LTO mode: full (exact stock match, slower) or thin (faster CI)"
+        required: false
+        default: "full"
+        type: choice
+        options:
+          - full
+          - thin
+      custom_localversion:
+        description: "Compile-time LOCALVERSION suffix (e.g. -gki to match stock cleanly)"
+        required: false
+        default: "-gki"
+        type: string
+      enforce_abi_gate:
+        description: "Fail build if ANY symbol CRC drifts from android/abi_gki_aarch64.xml"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  build-mayfly-510:
+    name: "mayfly 5.10 GKI (${{ inputs.lto_mode }} LTO)"
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+
+    steps:
+      - name: Checkout CI repository
+        uses: actions/checkout@v4
+
+      - name: Free disk space on runner
+        uses: endersonmenezes/free-disk-space@v4
+        with:
+          remove_android: true
+          remove_dotnet: true
+          remove_haskell: true
+          remove_tool_cache: true
+          remove_swap: true
+          remove_packages: "azure-cli google-cloud-cli microsoft-edge-stable google-chrome-stable firefox"
+          remove_packages_one_command: true
+          remove_folders: "/usr/share/swift /usr/share/miniconda /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/share/powershell"
+
+      - name: Add 16 GB swap for Clang Full LTO
+        uses: pierotofy/set-swap-space@master
+        with:
+          swap-size-gb: 16
+
+      - name: Install host build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential cpio curl flex git libelf-dev \
+            libssl-dev lld lz4 python3 rsync unzip xz-utils zip
+
+      - name: Cache & fetch AOSP clang-r416183b (exact android12-5.10 GKI compiler)
+        id: clang-cache
+        uses: actions/cache@v4
+        with:
+          path: ~/toolchain/clang-r416183b
+          key: aosp-clang-r416183b-v1
+
+      - name: Download AOSP clang-r416183b if cache miss
+        if: steps.clang-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/toolchain/clang-r416183b
+          curl -fSL --retry 5 --retry-delay 5 \
+            "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/refs/heads/android12-release/clang-r416183b.tar.gz" \
+            -o /tmp/clang-r416183b.tar.gz
+          tar -xzf /tmp/clang-r416183b.tar.gz -C ~/toolchain/clang-r416183b
+          rm -f /tmp/clang-r416183b.tar.gz
+          ~/toolchain/clang-r416183b/bin/clang --version
+
+      - name: Clone LineageOS sm8450 kernel (${{ inputs.kernel_branch }})
+        run: |
+          set -euo pipefail
+          git clone --depth=1 -b "${{ inputs.kernel_branch }}" \
+            https://github.com/LineageOS/android_kernel_xiaomi_sm8450.git kernel
+          cd kernel
+          echo "KERNEL_SHA=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
+          echo "KERNEL_VER=$(make -s kernelversion)" >> "$GITHUB_ENV"
+          git log -1 --oneline
+
+      - name: Integrate KernelSU-Next (pershoot dev-susfs) & SUSFS (gki-android12-5.10)
+        if: ${{ inputs.enable_ksu_susfs }}
+        run: |
+          set -euo pipefail
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "github-actions[bot]@users.noreply.github.com"
+
+          # 1. Clone pershoot/KernelSU-Next (dev-susfs already carries SUSFS glue for KSU-Next uapi v6)
+          git clone --depth=1 -b dev-susfs https://github.com/pershoot/KernelSU-Next.git KernelSU-Next
+          echo "KSUN_SHA=$(git -C KernelSU-Next rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
+          ln -sfn ../../KernelSU-Next/kernel kernel/drivers/kernelsu
+          grep -q "kernelsu" kernel/drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> kernel/drivers/Makefile
+          grep -q 'drivers/kernelsu/Kconfig' kernel/drivers/Kconfig || sed -i '/endmenu/i source "drivers/kernelsu/Kconfig"' kernel/drivers/Kconfig
+
+          # 2. Clone simonpunk/susfs4ksu (gki-android12-5.10) + verified pershoot coexistence fixes
+          git clone -b gki-android12-5.10 https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
+          cd susfs4ksu
+          git fetch https://gitlab.com/pershoot/susfs4ksu.git \
+            c295ff24c3108934d1ed800510d62a8724ee2925 \
+            08cbf196246bfec6844beaaf89073a5b49df2895 \
+            2e6b9936e3ab100c21b76f708f1076f95112836e
+          git cherry-pick c295ff24c3108934d1ed800510d62a8724ee2925
+          git cherry-pick 08cbf196246bfec6844beaaf89073a5b49df2895
+          git cherry-pick 2e6b9936e3ab100c21b76f708f1076f95112836e
+          echo "SUSFS_SHA=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
+          cd "$GITHUB_WORKSPACE"
+
+          # 3. Copy SUSFS kernel files & apply 50_add_susfs_in_gki-android12-5.10.patch
+          cp -f susfs4ksu/kernel_patches/fs/* kernel/fs/
+          cp -f susfs4ksu/kernel_patches/include/linux/* kernel/include/linux/
+          python3 scripts/susfs_fixups.py pre kernel
+
+          cd kernel
+          if ! patch -p1 --forward < ../susfs4ksu/kernel_patches/50_add_susfs_in_gki-android12-5.10.patch; then
+            # Known 5.10 LTS reject in fs/stat.c (backported vfs_getattr error check)
+            if [ -f fs/stat.c.rej ] && grep -q '^+orig_flow:' fs/stat.c.rej; then
+              echo "[*] Applying verified 5.10 LTS fs/stat.c reshape patch..."
+              patch -p1 < ../patches/stat_vfs_statx_lts.patch
+              rm -f fs/stat.c.rej
+            fi
+            LEFTOVERS="$(find . -name '*.rej')"
+            if [ -n "$LEFTOVERS" ]; then
+              echo "::error::Unexpected SUSFS patch rejects: $LEFTOVERS" >&2
+              for r in $LEFTOVERS; do
+                echo "=== $r ===" >&2
+                cat "$r" >&2
+              done
+              exit 1
+            fi
+          fi
+          cd "$GITHUB_WORKSPACE"
+          python3 scripts/susfs_fixups.py post kernel
+
+      - name: Configure kernel (.config + KMI-safe fragments)
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/toolchain/clang-r416183b/bin:$PATH"
+          cd kernel
+
+          MAKE_ARGS=(
+            O=out
+            ARCH=arm64
+            LLVM=1
+            LLVM_IAS=1
+            CROSS_COMPILE=aarch64-linux-gnu-
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+          )
+
+          if [ "${{ inputs.use_mayfly_fragments }}" = "true" ]; then
+            make "${MAKE_ARGS[@]}" \
+              gki_defconfig \
+              vendor/waipio_GKI.config \
+              vendor/xiaomi_GKI.config \
+              vendor/mayfly_GKI.config
+          else
+            make "${MAKE_ARGS[@]}" gki_defconfig
+          fi
+
+          # Clean compile-time LOCALVERSION (no -dirty suffix)
+          scripts/config --file out/.config --disable CONFIG_LOCALVERSION_AUTO
+          scripts/config --file out/.config --set-str CONFIG_LOCALVERSION "${{ inputs.custom_localversion }}"
+          touch .scmversion
+
+          # LTO choice (full matches stock KMI & optimization; thin is faster for quick tests)
+          if [ "${{ inputs.lto_mode }}" = "thin" ]; then
+            scripts/config --file out/.config --disable CONFIG_LTO_CLANG_FULL
+            scripts/config --file out/.config --enable CONFIG_LTO_CLANG_THIN
+          else
+            scripts/config --file out/.config --disable CONFIG_LTO_CLANG_THIN
+            scripts/config --file out/.config --enable CONFIG_LTO_CLANG_FULL
+          fi
+
+          # KSU-Next + SUSFS flags
+          if [ "${{ inputs.enable_ksu_susfs }}" = "true" ]; then
+            while IFS= read -r line; do
+              [[ -z "$line" || "$line" =~ ^# ]] && continue
+              sym="${line%%=*}"
+              val="${line#*=}"
+              case "$val" in
+                y) scripts/config --file out/.config --enable "$sym" ;;
+                n) scripts/config --file out/.config --disable "$sym" ;;
+              esac
+            done < ../configs/ksu_susfs.fragment
+          fi
+
+          # Optional KMI-safe TCP BBR default
+          if [ "${{ inputs.enable_bbr }}" = "true" ]; then
+            scripts/config --file out/.config --enable CONFIG_TCP_CONG_ADVANCED
+            scripts/config --file out/.config --enable CONFIG_TCP_CONG_BBR
+            scripts/config --file out/.config --enable CONFIG_DEFAULT_BBR
+            scripts/config --file out/.config --set-str CONFIG_DEFAULT_TCP_CONG "bbr"
+          fi
+
+          make "${MAKE_ARGS[@]}" olddefconfig
+
+          echo "=== Key resolved .config flags ==="
+          grep -E '^CONFIG_(LOCALVERSION|LTO_CLANG|CFI_CLANG|MODVERSIONS|KSU|TCP_CONG_BBR|DEFAULT_TCP_CONG|ZRAM|MI_CHARGER|BQ_FUEL)' out/.config || true
+
+      - name: Compile 5.10 GKI Image & check Module.symvers
+        env:
+          KBUILD_BUILD_USER: build-user
+          KBUILD_BUILD_HOST: build-host
+        run: |
+          set -euo pipefail
+          export PATH="$HOME/toolchain/clang-r416183b/bin:$PATH"
+          cd kernel
+          make -j"$(nproc)" \
+            O=out \
+            ARCH=arm64 \
+            LLVM=1 \
+            LLVM_IAS=1 \
+            CROSS_COMPILE=aarch64-linux-gnu- \
+            CROSS_COMPILE_COMPAT=arm-linux-gnueabi- \
+            KCFLAGS="-D__ANDROID_COMMON_KERNEL__" \
+            Image modules
+
+          ls -lh out/arch/arm64/boot/Image out/Module.symvers
+          strings out/arch/arm64/boot/Image | grep -m 1 '^Linux version ' || true
+
+      - name: Run KMI ABI Gate (vs in-tree android/abi_gki_aarch64.xml)
+        run: |
+          set -euo pipefail
+          mkdir -p build-reports
+          EXTRA_ARGS=()
+          if [ "${{ inputs.enforce_abi_gate }}" != "true" ]; then
+            EXTRA_ARGS+=(--warn-only)
+          fi
+          python3 scripts/abi_gate.py \
+            --symvers kernel/out/Module.symvers \
+            --stock-xml kernel/android/abi_gki_aarch64.xml \
+            --report build-reports/abi-gate.txt \
+            "${EXTRA_ARGS[@]}"
+
+      - name: Package raw Image + AnyKernel3 zip + Build metadata
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          cp kernel/out/arch/arm64/boot/Image dist/Image
+          cp kernel/out/.config dist/built.config
+          cp build-reports/abi-gate.txt dist/abi-gate.txt
+
+          # Build AnyKernel3 zip (backup option; primary workflow is PC magiskboot repack + fastboot boot)
+          git clone --depth=1 -b gki-2.0 https://github.com/WildKernels/AnyKernel3.git AnyKernel3
+          cp kernel/out/arch/arm64/boot/Image AnyKernel3/Image
+          STAMP="$(date -u +%Y%m%d-%H%M)"
+          SAFE_LV="$(printf '%s' '${{ inputs.custom_localversion }}' | tr -cd 'A-Za-z0-9._-')"
+          AK3_NAME="mayfly-${KERNEL_VER}${SAFE_LV}-ksun-susfs-${STAMP}.zip"
+          (cd AnyKernel3 && zip -r9 "../dist/${AK3_NAME}" . -x '.git*' 'README.md' '*placeholder')
+
+          # Write concise build manifest & SHA256
+          {
+            echo "kernel_version=${KERNEL_VER}"
+            echo "kernel_branch=${{ inputs.kernel_branch }}"
+            echo "kernel_sha=${KERNEL_SHA}"
+            echo "ksu_susfs=${{ inputs.enable_ksu_susfs }}"
+            echo "ksun_sha=${KSUN_SHA:-none}"
+            echo "susfs_sha=${SUSFS_SHA:-none}"
+            echo "mayfly_fragments=${{ inputs.use_mayfly_fragments }}"
+            echo "bbr=${{ inputs.enable_bbr }}"
+            echo "lto_mode=${{ inputs.lto_mode }}"
+            echo "localversion=${{ inputs.custom_localversion }}"
+            echo "banner=$(strings dist/Image | grep -m 1 '^Linux version ' || echo unknown)"
+          } > dist/build-info.txt
+
+          (cd dist && sha256sum Image "${AK3_NAME}" > SHA256SUMS.txt)
+          cat dist/build-info.txt
+          cat dist/SHA256SUMS.txt
+
+      - name: Upload Kernel Artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: mayfly-510-kernel-${{ env.KERNEL_VER }}-${{ github.run_number }}
+          path: dist/**
+          retention-days: 30

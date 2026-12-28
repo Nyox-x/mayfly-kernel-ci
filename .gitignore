@@ -1,0 +1,12 @@
+out/
+work/
+local_backups/
+dist/
+build-reports/
+*.img
+*.zip
+*.tar.gz
+Image
+Image.lz4
+__pycache__/
+*.pyc
