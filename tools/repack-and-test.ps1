@@ -1,25 +1,24 @@
 ﻿<#
 .SYNOPSIS
-  Safe PC-side boot.img repacker and zero-write `fastboot boot` helper for Xiaomi 12S (mayfly).
+  Safe PC-side boot_b.img repacker & 4-assertion offline verifier for Xiaomi 12S (mayfly).
 
 .DESCRIPTION
-  1. Never runs `fastboot flash` — strictly repacks and (optionally) runs `fastboot boot` in RAM.
-  2. Verifies repacked boot.img by re-unpacking and checking exact SHA256 of both kernel Image
-     and original ramdisk.cpio before allowing boot.
-  3. Can optionally pull your phone's existing read-only stock boot backup from
-     `/data/adb/backup_opt_20261202/boot_a_5.10.269_20261206.img` once.
+  1. Never runs `fastboot flash` — strictly repacks and runs 4 offline assertions:
+     (a) unpacked kernel SHA256 == input Image SHA256
+     (b) unpacked ramdisk.cpio SHA256 == original boot_b ramdisk SHA256 (byte-for-byte intact)
+     (c) AVB0 descriptor image_size == original partition image_size (via scripts/fix_avb_hash.py)
+     (d) AVB0 SHA256 digest verified clean (zero touch to vbmeta_b)
+  2. Defaults to `local_backups\boot_b_alphacore_v3.1.1.img` (active slot _b ramdisk baseline).
+  3. Note: Xiaomi 12S SM8450 ABL returns OKAY for `fastboot boot` on boot_v4 but falls back to
+     flash within 0-3s; therefore RAM boot is NOT used as the primary workflow.
 
 .EXAMPLE
-  # Step A (one-time): pull stock boot_a backup from phone into local_backups\
-  .\tools\repack-and-test.ps1 -PullStockBoot
+  # Standard safe offline repack (default slot _b stock ramdisk, no fastboot executed)
+  .\tools\repack-and-test.ps1 -ImagePath .\out\ci-latest\*\Image
 
 .EXAMPLE
-  # Step B: repack downloaded CI Image with stock boot_a (DryRun - no fastboot command executed)
-  .\tools\repack-and-test.ps1 -ImagePath .\dist\Image
-
-.EXAMPLE
-  # Step C: repack AND boot in RAM via fastboot boot (requires phone in Fastboot mode)
-  .\tools\repack-and-test.ps1 -ImagePath .\dist\Image -BootNow
+  # Repack with a custom base boot image
+  .\tools\repack-and-test.ps1 -ImagePath .\out\ci-latest\*\Image -StockBoot .\local_backups\boot_b_alphacore_v3.1.1.img
 #>
 
 [CmdletBinding()]
@@ -52,13 +51,15 @@ function Get-Sha256 {
 
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot '..')).Path
 if (-not $StockBoot) {
-    $StockBoot = Join-Path $repoRoot 'local_backups\boot_a_orig.img'
+    $slotBBackup = Join-Path $repoRoot 'local_backups\boot_b_alphacore_v3.1.1.img'
+    $slotABackup = Join-Path $repoRoot 'local_backups\boot_a_orig.img'
+    $StockBoot = if (Test-Path $slotBBackup) { $slotBBackup } else { $slotABackup }
 }
 $backupDir = Join-Path $repoRoot 'local_backups'
 $outDir = Join-Path $repoRoot 'out'
 New-Item -ItemType Directory -Path $backupDir, $outDir -Force | Out-Null
 
-# Optional Mode 1: pull stock boot_a backup from phone (read-only on phone)
+# Optional Mode 1: pull a boot backup from phone (read-only on phone)
 if ($PullStockBoot) {
     $adb = Resolve-Tool -Name 'adb' -Fallbacks @('C:\platform-tools\adb.exe')
     $adbArgs = @()
@@ -104,9 +105,9 @@ if (-not $MagiskBoot) {
     )
 }
 
-Write-Host "=== Xiaomi 12S Safe Boot Repack ===" -ForegroundColor Cyan
+Write-Host "=== Xiaomi 12S Safe Boot Repack (slot _b workflow) ===" -ForegroundColor Cyan
 Write-Host "  magiskboot : $MagiskBoot"
-Write-Host "  stock boot : $StockFull"
+Write-Host "  base boot  : $StockFull"
 Write-Host "  new Image  : $ImageFull"
 
 # Quick sanity check: uncompressed ARM64 Image magic ("ARMd" at offset 0x38)
@@ -119,7 +120,7 @@ if ($magic -ne 'ARMd') {
 $imgSha = Get-Sha256 $ImageFull
 $stockSha = Get-Sha256 $StockFull
 Write-Host "  Image SHA256 : $imgSha"
-Write-Host "  Stock SHA256 : $stockSha"
+Write-Host "  Base SHA256  : $stockSha"
 
 # Extract Linux version banner from Image
 $rawBytes = [System.IO.File]::ReadAllBytes($ImageFull)
@@ -137,7 +138,7 @@ $outImg = Join-Path $outDir "boot_mayfly_test_$stamp.img"
 
 try {
     Push-Location $workDir
-    Write-Host "`n[1/3] Unpacking stock boot.img..."
+    Write-Host "`n[1/4] Unpacking base boot image..."
     & $MagiskBoot unpack -h $StockFull
     if ($LASTEXITCODE -ne 0) { throw "magiskboot unpack failed." }
 
@@ -145,20 +146,22 @@ try {
         Get-Sha256 (Join-Path $workDir 'ramdisk.cpio')
     } else { '<none>' }
 
-    Write-Host "[2/3] Swapping kernel Image and repacking..."
+    Write-Host "[2/4] Swapping kernel Image and repacking..."
     Copy-Item -LiteralPath $ImageFull -Destination (Join-Path $workDir 'kernel') -Force
     & $MagiskBoot repack $StockFull $outImg
     if ($LASTEXITCODE -ne 0) { throw "magiskboot repack failed." }
     Pop-Location
 
+    Write-Host "[3/4] Syncing and verifying AVB0 descriptor (img_sz & SHA256)..."
     $avbFix = Join-Path $repoRoot 'scripts\fix_avb_hash.py'
-    if (Test-Path $avbFix) {
-        $py = Resolve-Tool -Name 'python' -Fallbacks @('python3')
-        & $py $avbFix $outImg
-        if ($LASTEXITCODE -ne 0) { throw "AVB0 hash sync/verify failed!" }
+    if (-not (Test-Path $avbFix)) {
+        throw "Required AVB fixer missing: $avbFix"
     }
+    $py = Resolve-Tool -Name 'python' -Fallbacks @('python3')
+    & $py $avbFix $outImg
+    if ($LASTEXITCODE -ne 0) { throw "AVB0 hash sync/verify failed!" }
 
-    Write-Host "[3/3] Independent round-trip verification..."
+    Write-Host "[4/4] Independent round-trip verification..."
     Push-Location $verifyDir
     & $MagiskBoot unpack -h $outImg
     if ($LASTEXITCODE -ne 0) { throw "Verification unpack failed!" }
@@ -178,32 +181,32 @@ try {
 
     $outSha = Get-Sha256 $outImg
     $outSize = (Get-Item $outImg).Length
-    Write-Host "`n[+] REPACK VERIFIED 100% OK" -ForegroundColor Green
+    Write-Host "`n[+] REPACK VERIFIED 4/4 ASSERTIONS OK" -ForegroundColor Green
     Write-Host "    Output   : $outImg ($outSize bytes)"
     Write-Host "    SHA256   : $outSha"
     Write-Host "    Kernel   : MATCH ($verKernelSha)"
     Write-Host "    Ramdisk  : MATCH ($verRamdiskSha)"
+    Write-Host "    AVB0     : img_sz & SHA256 VERIFIED"
 } finally {
     if ((Get-Location).Path -like "$workDir*") { Pop-Location }
     Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue
 }
 
 if ($BootNow) {
+    Write-Warning "SM8450 mayfly ABL returns OKAY for 'fastboot boot' on boot_v4 but falls back to flash within 0-3s. Prefer manual boot_b flash + rollback-boot-b.ps1."
     $fastboot = Resolve-Tool -Name 'fastboot' -Fallbacks @('C:\platform-tools\fastboot.exe')
     Write-Host "`n[*] Checking fastboot device..."
     $devs = (& $fastboot devices) | Where-Object { $_ -match '\S' }
     if (-not $devs) {
         throw "No fastboot device detected. Boot phone into Fastboot mode first (adb reboot bootloader)."
     }
-    Write-Host "[*] Executing ZERO-WRITE RAM boot: fastboot boot $outImg" -ForegroundColor Yellow
-    Write-Host "    (If anything goes wrong, hold Power button to reboot -> phone returns to previous kernel untouched!)"
     & $fastboot boot $outImg
     if ($LASTEXITCODE -ne 0) { throw "fastboot boot failed with exit code $LASTEXITCODE" }
-    Write-Host "[+] RAM boot triggered! Wait ~30s and run .\tools\verify-boot.ps1" -ForegroundColor Green
 } else {
-    Write-Host "`nNext step (verify active slot first; note SM8450 ABL may ignore fastboot boot for boot_v4):" -ForegroundColor Yellow
-    Write-Host "  1. Always back up active slot boot_<a|b> first and note active slot (fastboot getvar current-slot)."
-    Write-Host "  2. If rollback is ever needed after flashing boot_b, ALWAYS restore BOTH partition and active slot:"
-    Write-Host "       fastboot flash boot_b `"<backup-boot_b.img>`" && fastboot --set-active=b && fastboot reboot"
-    Write-Host "  3. After Android boots, run: .\tools\verify-boot.ps1"
+    Write-Host "`nNext step (manual authorized flash to active slot boot_b ONLY):" -ForegroundColor Yellow
+    Write-Host "  1. Confirm active slot is 'b':   fastboot getvar current-slot"
+    Write-Host "  2. Flash single partition only:  fastboot flash boot_b `"$outImg`""
+    Write-Host "  3. Keep slot b active & reboot:  fastboot --set-active=b && fastboot reboot"
+    Write-Host "  4. Verify after Android boots:   .\tools\verify-boot.ps1"
+    Write-Host "  5. Instant 5s rollback if needed: .\tools\rollback-boot-b.ps1"
 }
