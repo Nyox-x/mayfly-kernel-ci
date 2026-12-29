@@ -23,6 +23,15 @@ on:
         required: false
         default: true
         type: boolean
+      default_qdisc:
+        description: "Default network queueing discipline baked at compile time (KMI-safe)"
+        required: false
+        default: "fq"
+        type: choice
+        options:
+          - fq
+          - fq_codel
+          - pfifo_fast
       lto_mode:
         description: "Clang LTO mode: full (exact stock match, slower) or thin (faster CI)"
         required: false
@@ -228,11 +237,35 @@ jobs:
             scripts/config --file out/.config --set-str CONFIG_DEFAULT_TCP_CONG "bbr"
           fi
 
+          # Compile-time default qdisc (ensures default mq root attaches fq/fq_codel to all WLAN/rmnet queues)
+          case "${{ inputs.default_qdisc }}" in
+            fq)
+              scripts/config --file out/.config --enable CONFIG_NET_SCH_FQ
+              scripts/config --file out/.config --enable CONFIG_NET_SCH_DEFAULT
+              scripts/config --file out/.config --enable CONFIG_DEFAULT_FQ
+              scripts/config --file out/.config --disable CONFIG_DEFAULT_FQ_CODEL
+              scripts/config --file out/.config --disable CONFIG_DEFAULT_PFIFO_FAST
+              ;;
+            fq_codel)
+              scripts/config --file out/.config --enable CONFIG_NET_SCH_FQ_CODEL
+              scripts/config --file out/.config --enable CONFIG_NET_SCH_DEFAULT
+              scripts/config --file out/.config --disable CONFIG_DEFAULT_FQ
+              scripts/config --file out/.config --enable CONFIG_DEFAULT_FQ_CODEL
+              scripts/config --file out/.config --disable CONFIG_DEFAULT_PFIFO_FAST
+              ;;
+            pfifo_fast)
+              scripts/config --file out/.config --disable CONFIG_NET_SCH_DEFAULT
+              ;;
+          esac
+
           make "${MAKE_ARGS[@]}" olddefconfig
 
           echo "=== Key resolved .config flags ==="
-          grep -E '^CONFIG_(CLANG_VERSION|LOCALVERSION|LTO_CLANG|CFI_CLANG|MODVERSIONS|STACKPROTECTOR_PER_TASK|DEBUG_FS|PAGE_OWNER|KSU|TCP_CONG_BBR|DEFAULT_TCP_CONG|ZRAM|MI_CHARGER|BQ_FUEL)' out/.config || true
+          grep -E '^CONFIG_(CLANG_VERSION|LOCALVERSION|LTO_CLANG|CFI_CLANG|MODVERSIONS|STACKPROTECTOR_PER_TASK|DEBUG_FS|PAGE_OWNER|KSU|TCP_CONG_BBR|DEFAULT_TCP_CONG|NET_SCH_DEFAULT|DEFAULT_FQ|DEFAULT_NET_SCH|ZRAM|MI_CHARGER|BQ_FUEL)' out/.config || true
           grep -q '^CONFIG_STACKPROTECTOR_PER_TASK=y$' out/.config || { echo "::error::CONFIG_STACKPROTECTOR_PER_TASK=y is required to match vendor_dlkm modules!" >&2; exit 1; }
+          if [ "${{ inputs.default_qdisc }}" != "pfifo_fast" ]; then
+            grep -q "^CONFIG_DEFAULT_NET_SCH=\"${{ inputs.default_qdisc }}\"$" out/.config || { echo "::error::CONFIG_DEFAULT_NET_SCH did not resolve to ${{ inputs.default_qdisc }}!" >&2; exit 1; }
+          fi
           if [ "${{ inputs.use_mayfly_fragments }}" = "true" ]; then
             ! grep -q '^CONFIG_DEBUG_FS=y$' out/.config || { echo "::error::CONFIG_DEBUG_FS should be disabled via vendor/debugfs.config!" >&2; exit 1; }
           fi
@@ -322,6 +355,7 @@ jobs:
             echo "susfs_sha=${SUSFS_SHA:-none}"
             echo "mayfly_fragments=${{ inputs.use_mayfly_fragments }}"
             echo "bbr=${{ inputs.enable_bbr }}"
+            echo "default_qdisc=${{ inputs.default_qdisc }}"
             echo "lto_mode=${{ inputs.lto_mode }}"
             echo "localversion=${{ inputs.custom_localversion }}"
             echo "config_sha256=$(sha256sum dist/built.config | awk '{print $1}')"
