@@ -151,6 +151,13 @@ try {
     if ($LASTEXITCODE -ne 0) { throw "magiskboot repack failed." }
     Pop-Location
 
+    $avbFix = Join-Path $repoRoot 'scripts\fix_avb_hash.py'
+    if (Test-Path $avbFix) {
+        $py = Resolve-Tool -Name 'python' -Fallbacks @('python3')
+        & $py $avbFix $outImg
+        if ($LASTEXITCODE -ne 0) { throw "AVB0 hash sync/verify failed!" }
+    }
+
     Write-Host "[3/3] Independent round-trip verification..."
     Push-Location $verifyDir
     & $MagiskBoot unpack -h $outImg
