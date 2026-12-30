@@ -80,6 +80,19 @@ class AbiGateTests(unittest.TestCase):
         self.assertIn("1 provider mismatch(es)", err)
         self.assertIn("ours=drivers/power/supply/qti_battery_charger\texpected=vmlinux", rep)
 
+    def test_truncated_baseline(self):
+        row = "0x11111111\tsym_a\tvmlinux\n"
+        rc, _, err, _ = self._run_gate(row, row, ["--expected-count", "2"])
+        self.assertNotEqual(rc, 0)
+        self.assertIn("expected 2 baseline symbols", err)
+
+    def test_bad_input_never_silently_ignored(self):
+        row = "0x11111111\tsym_a\tvmlinux\n"
+        for stock, built in [(row + row, row), (row, row + row), (row + "bad\n", row)]:
+            with self.subTest(stock=stock, built=built):
+                rc, _, _, _ = self._run_gate(stock, built)
+                self.assertNotEqual(rc, 0)
+
     def test_warn_only_exits_zero(self):
         stock = "0x11111111\tsym_a\tvmlinux\tEXPORT_SYMBOL\n"
         built = "0x99999999\tsym_other\tvmlinux\tEXPORT_SYMBOL\n"

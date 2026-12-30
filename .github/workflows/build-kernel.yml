@@ -3,6 +3,16 @@ name: Build Xiaomi 12S (mayfly) 5.10 GKI Kernel
 on:
   workflow_dispatch:
     inputs:
+      candidate:
+        description: "stock-control and both single-change candidates require pfifo_fast and the pinned kernel."
+        type: choice
+        default: baseline
+        required: true
+        options:
+          - baseline
+          - stock-control
+          - binder-alloc
+          - s2idle-pending
       kernel_branch:
         description: "LineageOS android_kernel_xiaomi_sm8450 branch"
         required: true
@@ -59,10 +69,48 @@ jobs:
     name: "mayfly 5.10 GKI (${{ inputs.lto_mode }} LTO)"
     runs-on: ubuntu-latest
     timeout-minutes: 150
+    env:
+      PROFILE: ${{ inputs.candidate }}
+      KERNEL_BRANCH: ${{ inputs.kernel_branch }}
+      LOCAL_SUFFIX: ${{ inputs.custom_localversion }}
 
     steps:
       - name: Checkout CI repository
         uses: actions/checkout@v4
+
+      - name: Check baseline and run offline tests before preparing the runner
+        run: |
+          set -euo pipefail
+          [[ "$PROFILE" =~ ^(baseline|stock-control|binder-alloc|s2idle-pending)$ ]]
+          [[ "$LOCAL_SUFFIX" =~ ^[a-zA-Z0-9._-]{0,48}$ ]]
+          git check-ref-format --branch "$KERNEL_BRANCH" >/dev/null
+          if [[ "$PROFILE" != baseline ]]; then
+            [[ "$KERNEL_BRANCH" == lineage-24.0 && "$LOCAL_SUFFIX" == -gki ]]
+            [[ "${{ inputs.lto_mode }}" == full && "${{ inputs.enforce_abi_gate }}" == true ]]
+            [[ "${{ inputs.use_mayfly_fragments }}" == true && "${{ inputs.enable_bbr }}" == true ]]
+            [[ "${{ inputs.enable_ksu_susfs }}" == true ]]
+            [[ "${{ inputs.default_qdisc }}" == pfifo_fast ]]
+          fi
+          python3 -B scripts/release_gate.py --baseline
+          python3 -B -m unittest discover -s scripts -p 'test_*.py'
+
+      - name: Check out kernel and validate the whole candidate before toolchain setup
+        run: |
+          set -euo pipefail
+          url=https://github.com/LineageOS/android_kernel_xiaomi_sm8450.git
+          if [[ "$PROFILE" == baseline ]]; then
+            git clone --depth=1 -b "$KERNEL_BRANCH" "$url" kernel
+          else
+            sha=$(python3 -B -c 'from scripts.mayfly_candidate import KERNEL; print(KERNEL)')
+            git init -q kernel
+            git -C kernel remote add origin "$url"
+            git -C kernel fetch --depth=1 origin "$sha"
+            git -C kernel checkout --detach FETCH_HEAD
+          fi
+          python3 -B scripts/mayfly_candidate.py "$PROFILE" kernel --apply
+          echo "KERNEL_SHA=$(git -C kernel rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
+          echo "KERNEL_VER=$(make -s -C kernel kernelversion)" >> "$GITHUB_ENV"
+          git -C kernel log -1 --oneline
 
       - name: Free disk space on runner
         uses: endersonmenezes/free-disk-space@v4
@@ -87,7 +135,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             bc bison build-essential cpio curl flex git libelf-dev \
-            libssl-dev lld lz4 python3 rsync unzip xz-utils zip
+            libssl-dev lld lz4 pahole python3 rsync unzip xz-utils zip
 
       - name: Cache & fetch AOSP clang-r596125 (Clang 22.0.2 matching DerpFest 17 / vendor_dlkm)
         id: clang-cache
@@ -109,16 +157,6 @@ jobs:
           export LD_LIBRARY_PATH="$HOME/toolchain/clang-r596125/lib:$HOME/toolchain/clang-r596125/lib64:${LD_LIBRARY_PATH:-}"
           ~/toolchain/clang-r596125/bin/clang --version
           ~/toolchain/clang-r596125/bin/ld.lld --version
-
-      - name: Clone LineageOS sm8450 kernel (${{ inputs.kernel_branch }})
-        run: |
-          set -euo pipefail
-          git clone --depth=1 -b "${{ inputs.kernel_branch }}" \
-            https://github.com/LineageOS/android_kernel_xiaomi_sm8450.git kernel
-          cd kernel
-          echo "KERNEL_SHA=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
-          echo "KERNEL_VER=$(make -s kernelversion)" >> "$GITHUB_ENV"
-          git log -1 --oneline
 
       - name: Integrate KernelSU-Next (pershoot dev-susfs) & SUSFS (gki-android12-5.10)
         if: ${{ inputs.enable_ksu_susfs }}
@@ -204,7 +242,7 @@ jobs:
 
           # Clean compile-time LOCALVERSION (no -dirty suffix)
           scripts/config --file out/.config --disable CONFIG_LOCALVERSION_AUTO
-          scripts/config --file out/.config --set-str CONFIG_LOCALVERSION "${{ inputs.custom_localversion }}"
+          scripts/config --file out/.config --set-str CONFIG_LOCALVERSION "$LOCAL_SUFFIX"
           touch .scmversion
 
           # LTO choice (full matches stock KMI & optimization; thin is faster for quick tests)
@@ -237,7 +275,7 @@ jobs:
             scripts/config --file out/.config --set-str CONFIG_DEFAULT_TCP_CONG "bbr"
           fi
 
-          # Compile-time default qdisc (ensures default mq root attaches fq/fq_codel to all WLAN/rmnet queues)
+          # Default for eligible TX queues. Verify real leaves on the device after boot.
           case "${{ inputs.default_qdisc }}" in
             fq)
               scripts/config --file out/.config --enable CONFIG_NET_SCH_FQ
@@ -259,6 +297,7 @@ jobs:
           esac
 
           make "${MAKE_ARGS[@]}" olddefconfig
+          python3 ../scripts/release_gate.py --config out/.config --qdisc "${{ inputs.default_qdisc }}" --lto "${{ inputs.lto_mode }}" --bbr "${{ inputs.enable_bbr }}"
 
           echo "=== Key resolved .config flags ==="
           grep -E '^CONFIG_(CLANG_VERSION|LOCALVERSION|LTO_CLANG|CFI_CLANG|MODVERSIONS|STACKPROTECTOR_PER_TASK|DEBUG_FS|PAGE_OWNER|KSU|TCP_CONG_BBR|DEFAULT_TCP_CONG|NET_SCH_DEFAULT|DEFAULT_FQ|DEFAULT_NET_SCH|ZRAM|MI_CHARGER|BQ_FUEL)' out/.config || true
@@ -295,7 +334,12 @@ jobs:
       - name: Run KMI ABI Gate & G3 Ownership Audit (vs real mayfly DerpFest 17 vendor_dlkm KMI baseline)
         run: |
           set -euo pipefail
-          python3 scripts/test_abi_gate.py
+          if [[ "$PROFILE" != baseline ]]; then
+            export PATH="$HOME/toolchain/clang-r596125/bin:$PATH"
+            export LD_LIBRARY_PATH="$HOME/toolchain/clang-r596125/lib:$HOME/toolchain/clang-r596125/lib64:${LD_LIBRARY_PATH:-}"
+          fi
+          python3 -B scripts/mayfly_candidate.py "$PROFILE" kernel --post-build
+          python3 scripts/release_gate.py --config kernel/out/.config --image kernel/out/arch/arm64/boot/Image --qdisc "${{ inputs.default_qdisc }}" --lto "${{ inputs.lto_mode }}" --bbr "${{ inputs.enable_bbr }}"
           mkdir -p build-reports
           EXTRA_ARGS=()
           if [ "${{ inputs.enforce_abi_gate }}" != "true" ]; then
@@ -304,7 +348,7 @@ jobs:
           python3 scripts/abi_gate.py \
             --symvers kernel/out/Module.symvers \
             --stock-symvers configs/mayfly_derpfest17_kmi.symvers \
-            --require-provider vmlinux \
+            --expected-count 2725 --require-provider vmlinux \
             --report build-reports/abi-gate.txt \
             "${EXTRA_ARGS[@]}"
 
@@ -323,6 +367,31 @@ jobs:
           } > build-reports/module-ownership.txt
           cat build-reports/module-ownership.txt
 
+      - name: Capture TCP layouts and compare if a reviewed baseline exists
+        run: |
+          set -euo pipefail
+          types=(tcp_skb_cb rate_sample tcp_congestion_ops tcp_sock inet_connection_sock sock sk_buff)
+          layout=build-reports/tcp-layout.txt
+          reference=configs/mayfly_tcp_layout.txt
+          status=build-reports/layout-status.txt
+          pahole --version > "$status"
+          complete=true
+          pahole -C "$(IFS=,; echo "${types[*]}")" kernel/out/vmlinux > "$layout" || complete=false
+          for type in "${types[@]}"; do
+            grep -Eq "^struct $type[[:space:]]*\{" "$layout" || complete=false
+          done
+          if [[ -f "$reference" ]]; then
+            [[ "$complete" == true ]] || { echo "::error::Incomplete TCP layout extraction"; exit 1; }
+            diff -u "$reference" "$layout"
+            echo "MATCH: reviewed TCP layout snapshot" >> "$status"
+          elif [[ "$complete" == true ]]; then
+            echo "UNCOMPARED: candidate snapshot only" >> "$status"
+          else
+            echo "::warning::Incomplete TCP type snapshot. Do not use as baseline."
+            echo "INCOMPLETE: no TCP layout verdict" >> "$status"
+          fi
+          cat "$status"
+
       - name: Package raw Image + AnyKernel3 zip + Build metadata
         run: |
           set -euo pipefail
@@ -332,19 +401,32 @@ jobs:
           cp kernel/out/Module.symvers dist/Module.symvers
           cp build-reports/abi-gate.txt dist/abi-gate.txt
           cp build-reports/module-ownership.txt dist/module-ownership.txt
+          cp build-reports/tcp-layout.txt build-reports/layout-status.txt dist/
 
           # Build AnyKernel3 zip (backup option; primary workflow is PC magiskboot repack + fix_avb_hash.py)
           git clone --depth=1 -b gki-2.0 https://github.com/WildKernels/AnyKernel3.git AnyKernel3
           cp kernel/out/arch/arm64/boot/Image AnyKernel3/Image
           STAMP="$(date -u +%Y%m%d-%H%M)"
-          SAFE_LV="$(printf '%s' '${{ inputs.custom_localversion }}' | tr -cd 'A-Za-z0-9._-')"
+          SAFE_LV="$LOCAL_SUFFIX"
           AK3_NAME="mayfly-${KERNEL_VER}${SAFE_LV}-ksun-susfs-${STAMP}.zip"
           (cd AnyKernel3 && zip -r9 "../dist/${AK3_NAME}" . -x '.git*' 'README.md' '*placeholder')
 
+          # Record the exact kernel diff and inspectable symbol addresses, not the entire vmlinux.
+          if [[ "$PROFILE" != baseline ]]; then
+            git -C kernel diff "$KERNEL_SHA" -- kernel/power/ arch/arm64/lib/clear_page.S drivers/android/binder.c drivers/android/binder_alloc.c drivers/base/power/wakeup.c | sha256sum > dist/candidate-diff.sha256
+            awk '$3 == "clear_page" {print $1, $2, $3}' kernel/out/System.map > dist/clear-page.txt
+          fi
           # Write reproducible build manifest & SHA256
           {
             echo "kernel_version=${KERNEL_VER}"
-            echo "kernel_branch=${{ inputs.kernel_branch }}"
+            echo "kernel_branch=${KERNEL_BRANCH}"
+            echo "candidate=$PROFILE"
+            if [[ "$PROFILE" == s2idle-pending ]]; then
+              echo "suspend_sha256=$(sha256sum kernel/kernel/power/suspend.c | cut -d' ' -f1)"
+            fi
+            if [[ "$PROFILE" == binder-alloc ]]; then
+              echo "binder_alloc_sha256=$(sha256sum kernel/drivers/android/binder_alloc.c | cut -d' ' -f1)"
+            fi
             echo "kernel_sha=${KERNEL_SHA}"
             echo "ci_repo_sha=${GITHUB_SHA:-local}"
             echo "toolchain=aosp-clang-r596125"
@@ -357,12 +439,18 @@ jobs:
             echo "bbr=${{ inputs.enable_bbr }}"
             echo "default_qdisc=${{ inputs.default_qdisc }}"
             echo "lto_mode=${{ inputs.lto_mode }}"
-            echo "localversion=${{ inputs.custom_localversion }}"
+            echo "localversion=${LOCAL_SUFFIX}"
             echo "config_sha256=$(sha256sum dist/built.config | awk '{print $1}')"
-            echo "banner=$(strings dist/Image | grep -m 1 '^Linux version [0-9]' || echo unknown)"
+            echo "banner=$(strings dist/Image | awk '/^Linux version [0-9]/ && !found {print; found=1} END {if (!found) print "unknown"}')"
           } > dist/build-info.txt
 
-          (cd dist && sha256sum Image "${AK3_NAME}" built.config Module.symvers > SHA256SUMS.txt)
+          (cd dist && sha256sum Image "${AK3_NAME}" built.config Module.symvers build-info.txt tcp-layout.txt layout-status.txt > SHA256SUMS.txt)
+          if [[ "$PROFILE" != baseline ]]; then
+            (cd dist && sha256sum clear-page.txt candidate-diff.sha256 >> SHA256SUMS.txt)
+            proof=$(python3 -B -c 'from scripts.mayfly_candidate import PROOF_FILES; import sys; print(PROOF_FILES[sys.argv[1]])' "$PROFILE")
+            cp "kernel/out/$proof" dist/
+            (cd dist && sha256sum "$proof" >> SHA256SUMS.txt)
+          fi
           cat dist/build-info.txt
           cat dist/SHA256SUMS.txt
 

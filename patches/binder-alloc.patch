@@ -1,0 +1,73 @@
+--- a/drivers/android/binder_alloc.c
++++ b/drivers/android/binder_alloc.c
+@@ -27,6 +27,8 @@
+ #include "binder_trace.h"
+ #include <trace/hooks/binder.h>
+ 
++#define BINDER_ALLOC_MAX_SIZE SZ_4M
++
+ struct list_lru binder_alloc_lru;
+ 
+ static DEFINE_MUTEX(binder_alloc_mmap_lock);
+@@ -387,7 +389,8 @@
+ 				size_t offsets_size,
+ 				size_t extra_buffers_size,
+ 				int is_async,
+-				int pid)
++				int pid,
++				struct binder_buffer **spare)
+ {
+ 	struct rb_node *n = alloc->free_buffers.rb_node;
+ 	struct binder_buffer *buffer;
+@@ -508,12 +511,13 @@
+ 	if (buffer_size != size) {
+ 		struct binder_buffer *new_buffer;
+ 
+-		new_buffer = kzalloc(sizeof(*buffer), GFP_KERNEL);
++		new_buffer = *spare;
+ 		if (!new_buffer) {
+-			pr_err("%s: %d failed to alloc new buffer struct\n",
++			pr_err("%s: %d failed to alloc new buffer struct (split preallocation)\n",
+ 			       __func__, alloc->pid);
+ 			goto err_alloc_buf_struct_failed;
+ 		}
++		*spare = NULL;
+ 		new_buffer->user_data = (u8 __user *)buffer->user_data + size;
+ 		list_add(&new_buffer->entry, &buffer->entry);
+ 		new_buffer->free = 1;
+@@ -582,11 +586,25 @@
+ 					   int pid)
+ {
+ 	struct binder_buffer *buffer;
++	struct binder_buffer *spare = NULL;
++
++	/*
++	 * Keep split metadata allocation outside the mutex. No mapping
++	 * can split if any one component already fills the largest arena.
++	 * An exact fit can succeed even if preallocation failed.
++	 */
++	if (data_size < BINDER_ALLOC_MAX_SIZE &&
++	    offsets_size < BINDER_ALLOC_MAX_SIZE &&
++	    extra_buffers_size < BINDER_ALLOC_MAX_SIZE)
++		spare = kzalloc(sizeof(*spare), GFP_KERNEL);
+ 
+ 	mutex_lock(&alloc->mutex);
+ 	buffer = binder_alloc_new_buf_locked(alloc, data_size, offsets_size,
+-					     extra_buffers_size, is_async, pid);
++					     extra_buffers_size, is_async, pid,
++					     &spare);
+ 	mutex_unlock(&alloc->mutex);
++	if (spare)
++		kfree(spare);
+ 	return buffer;
+ }
+ 
+@@ -761,7 +779,7 @@
+ 		goto err_already_mapped;
+ 	}
+ 	alloc->buffer_size = min_t(unsigned long, vma->vm_end - vma->vm_start,
+-				   SZ_4M);
++				   BINDER_ALLOC_MAX_SIZE);
+ 	mutex_unlock(&binder_alloc_mmap_lock);
+ 
+ 	alloc->buffer = (void __user *)vma->vm_start;

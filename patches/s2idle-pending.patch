@@ -1,0 +1,19 @@
+--- a/kernel/power/suspend.c
++++ b/kernel/power/suspend.c
+@@ -500,6 +500,16 @@
+ 	if (error)
+ 		goto Close;
+ 
++	/* Nothing has entered device PM yet. Only unwind platform setup. */
++	if (state == PM_SUSPEND_TO_IDLE && pm_wakeup_pending()) {
++		error = -EBUSY;
++		suspend_stats.failed_prepare++;
++		dpm_save_failed_step(SUSPEND_PREPARE);
++		pr_info("Wakeup pending before device suspend\n");
++		log_suspend_abort_reason("Wakeup pending before device suspend");
++		goto Close;
++	}
++
+ 	suspend_console();
+ 	suspend_test_start();
+ 	error = dpm_suspend_start(PMSG_SUSPEND);

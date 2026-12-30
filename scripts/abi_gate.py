@@ -23,18 +23,23 @@ from typing import Dict, Optional, Tuple
 SymTable = Dict[str, Tuple[int, Optional[str]]]
 
 
-def load_symvers(path: str) -> SymTable:
+def load_symvers(path: str, *, strict: bool = False) -> SymTable:
     if not os.path.isfile(path):
         sys.exit(f"ERROR: symvers file not found at {path}")
     syms: SymTable = {}
     with open(path, encoding="utf-8", errors="replace") as f:
-        for line in f:
+        for number, line in enumerate(f, 1):
             s = line.strip()
             if not s or s.startswith("#"):
                 continue
             parts = s.split("\t")
             if len(parts) < 2:
                 parts = s.split()
+            if strict:
+                if len(parts) < 2 or not re.fullmatch(r"0x[0-9a-fA-F]{8}", parts[0]) or not parts[1].strip():
+                    sys.exit(f"ERROR: invalid symvers row {path}:{number}")
+                if parts[1] in syms:
+                    sys.exit(f"ERROR: duplicate symbol {parts[1]} at {path}:{number}")
             if len(parts) >= 2 and parts[0].startswith("0x"):
                 crc = int(parts[0], 16)
                 provider = parts[2].strip() if len(parts) >= 3 and parts[2].strip() else None
@@ -73,13 +78,14 @@ def main() -> None:
         default=None,
         help="Override required symbol provider (e.g. 'vmlinux'). Defaults to each baseline row's provider when set.",
     )
+    ap.add_argument("--expected-count", type=int, help="Required number of distinct baseline symbols")
     ap.add_argument("--report", required=True, help="Output report file path")
     ap.add_argument("--warn-only", action="store_true", help="Report failures as warnings and exit 0")
     args = ap.parse_args()
 
-    ours = load_symvers(args.symvers)
+    ours = load_symvers(args.symvers, strict=True)
     if args.stock_symvers:
-        stock = load_symvers(args.stock_symvers)
+        stock = load_symvers(args.stock_symvers, strict=True)
         baseline_label = f"symvers ({args.stock_symvers})"
     else:
         stock = load_stock_xml(args.stock_xml)
@@ -87,6 +93,9 @@ def main() -> None:
 
     if not stock:
         sys.exit(f"ERROR: parsed 0 symbols from baseline {baseline_label}")
+
+    if args.expected_count is not None and len(stock) != args.expected_count:
+        sys.exit(f"ERROR: expected {args.expected_count} baseline symbols, parsed {len(stock)}")
 
     common = sorted(set(ours.keys()) & set(stock.keys()))
     drifted = []
