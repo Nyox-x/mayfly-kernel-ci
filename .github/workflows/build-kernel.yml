@@ -318,7 +318,7 @@ jobs:
           export PATH="$HOME/toolchain/clang-r596125/bin:$PATH"
           export LD_LIBRARY_PATH="$HOME/toolchain/clang-r596125/lib:$HOME/toolchain/clang-r596125/lib64:${LD_LIBRARY_PATH:-}"
           cd kernel
-          make -j"$(nproc)" \
+          python3 -B ../scripts/observe_build.py -- make -j"$(nproc)" \
             O=out \
             ARCH=arm64 \
             LLVM=1 \
