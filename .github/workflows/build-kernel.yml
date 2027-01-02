@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       candidate:
-        description: "stock-control and both single-change candidates require pfifo_fast and the pinned kernel."
+        description: "Non-baseline builds use the pinned kernel. reclaim-readaround retains the s2idle fix."
         type: choice
         default: baseline
         required: true
@@ -13,6 +13,7 @@ on:
           - stock-control
           - binder-alloc
           - s2idle-pending
+          - reclaim-readaround
       kernel_branch:
         description: "LineageOS android_kernel_xiaomi_sm8450 branch"
         required: true
@@ -81,7 +82,7 @@ jobs:
       - name: Check baseline and run offline tests before preparing the runner
         run: |
           set -euo pipefail
-          [[ "$PROFILE" =~ ^(baseline|stock-control|binder-alloc|s2idle-pending)$ ]]
+          [[ "$PROFILE" =~ ^(baseline|stock-control|binder-alloc|s2idle-pending|reclaim-readaround)$ ]]
           [[ "$LOCAL_SUFFIX" =~ ^[a-zA-Z0-9._-]{0,48}$ ]]
           git check-ref-format --branch "$KERNEL_BRANCH" >/dev/null
           if [[ "$PROFILE" != baseline ]]; then
@@ -166,7 +167,14 @@ jobs:
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
 
           # 1. Clone pershoot/KernelSU-Next (dev-susfs already carries SUSFS glue for KSU-Next uapi v6)
-          git clone --depth=1 -b dev-susfs https://github.com/pershoot/KernelSU-Next.git KernelSU-Next
+          if [[ "$PROFILE" == reclaim-readaround ]]; then
+            git init -q KernelSU-Next
+            git -C KernelSU-Next remote add origin https://github.com/pershoot/KernelSU-Next.git
+            git -C KernelSU-Next fetch --depth=1 origin 4ac6918b1d2c06312cc7910e6625ac9acf64c96f
+            git -C KernelSU-Next checkout --detach FETCH_HEAD
+          else
+            git clone --depth=1 -b dev-susfs https://github.com/pershoot/KernelSU-Next.git KernelSU-Next
+          fi
           echo "KSUN_SHA=$(git -C KernelSU-Next rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
           ln -sfn ../../KernelSU-Next/kernel kernel/drivers/kernelsu
           grep -q "kernelsu" kernel/drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> kernel/drivers/Makefile
@@ -175,6 +183,9 @@ jobs:
           # 2. Clone simonpunk/susfs4ksu (gki-android12-5.10) + verified pershoot coexistence fixes
           git clone -b gki-android12-5.10 https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
           cd susfs4ksu
+          if [[ "$PROFILE" == reclaim-readaround ]]; then
+            git checkout --detach fecbf967f1aa60b90adc8237ab79a615f603f578
+          fi
           echo "SUSFS_BASE_SHA=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
           git fetch https://gitlab.com/pershoot/susfs4ksu.git \
             c295ff24c3108934d1ed800510d62a8724ee2925 \
@@ -309,6 +320,43 @@ jobs:
             ! grep -q '^CONFIG_DEBUG_FS=y$' out/.config || { echo "::error::CONFIG_DEBUG_FS should be disabled via vendor/debugfs.config!" >&2; exit 1; }
           fi
 
+      - name: Buffer link pressure with compressed swap on the temporary runner
+        if: inputs.candidate == 'reclaim-readaround'
+        run: |
+          set -euo pipefail
+          # Only touch this newly allocated GitHub-hosted VM, never a user's machine.
+          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux ]]
+          awk '/^SwapTotal:/ {ok=$2>=15*1024*1024} END {exit !ok}' /proc/meminfo
+          params=/sys/module/zswap/parameters
+          if [[ -r "$params/enabled" && -r "$params/max_pool_percent" ]]; then
+            current=$(cat "$params/max_pool_percent")
+            if [[ "$current" =~ ^[0-9]+$ ]] && (( current > 0 && current <= 25 )); then
+              if ! grep -Eiq '^(1|y)$' "$params/enabled"; then
+                echo 1 | sudo tee "$params/enabled" >/dev/null
+              fi
+              grep -Eiq '^(1|y)$' "$params/enabled"
+              echo "zswap enabled on CI VM, max pool $current%"
+            else
+              echo "::warning::zswap max_pool_percent=$current out of bounds; continuing with 16 GiB swap"
+            fi
+          elif [[ ! -e /sys/block/zram0 ]] && sudo modprobe -n zram 2>/dev/null; then
+            # Keep the existing swap as a lower-priority backing store.
+            sudo modprobe zram num_devices=1
+            test -b /dev/zram0
+            test "$(cat /sys/block/zram0/disksize)" = 0
+            if ! grep -q '^/dev/zram0 ' /proc/swaps; then
+              sudo zramctl --size 6G /dev/zram0
+              test "$(cat /sys/block/zram0/disksize)" = 6442450944
+              sudo mkswap /dev/zram0
+              sudo swapon --priority 100 /dev/zram0
+              awk '$1=="/dev/zram0" && $5==100 {ok=1} END {exit !ok}' /proc/swaps
+              echo 'Added a new, higher-priority 6 GiB compressed swap device to the CI VM'
+            fi
+          else
+            echo '::warning::Neither zswap nor zram available on this VM; proceeding with 16 GiB swap'
+          fi
+          awk '/^MemTotal:|^SwapTotal:|^SwapFree:/' /proc/meminfo
+
       - name: Compile 5.10 GKI Image & check Module.symvers
         env:
           KBUILD_BUILD_USER: build-user
@@ -318,6 +366,10 @@ jobs:
           export PATH="$HOME/toolchain/clang-r596125/bin:$PATH"
           export LD_LIBRARY_PATH="$HOME/toolchain/clang-r596125/lib:$HOME/toolchain/clang-r596125/lib64:${LD_LIBRARY_PATH:-}"
           cd kernel
+          if [[ "$PROFILE" == reclaim-readaround ]]; then
+            test "$(sha256sum out/.config | cut -d' ' -f1)" = bf41c6bc7b0ceac8a5d090a8371535705b8c9f5f53595c8ca2b75605c22ce7f6
+            test "$(sha256sum mm/filemap.c | cut -d' ' -f1)" = ab934c1b05fd4e6dddba7a120a6d34d2ce9abf80cd97a2d836bbb19514ea3c44
+          fi
           python3 -B ../scripts/observe_build.py -- make -j"$(nproc)" \
             O=out \
             ARCH=arm64 \
@@ -339,6 +391,13 @@ jobs:
             export LD_LIBRARY_PATH="$HOME/toolchain/clang-r596125/lib:$HOME/toolchain/clang-r596125/lib64:${LD_LIBRARY_PATH:-}"
           fi
           python3 -B scripts/mayfly_candidate.py "$PROFILE" kernel --post-build
+          if [[ "$PROFILE" == reclaim-readaround ]]; then
+            cd kernel
+            llvm-nm -nS --defined-only out/vmlinux | awk '$4 ~ /^(_text$|filemap_fault|filemap_map_pages|mmap_history_pages|mmap_tune_readaround|do_sync_mmap_readahead)/' > out/filemap-symbols.txt
+            grep -q 'filemap_fault' out/filemap-symbols.txt
+            sha256sum mm/filemap.c out/mm/filemap.o out/vmlinux out/arch/arm64/boot/Image > out/filemap-proof.txt
+            cd ..
+          fi
           python3 scripts/release_gate.py --config kernel/out/.config --image kernel/out/arch/arm64/boot/Image --qdisc "${{ inputs.default_qdisc }}" --lto "${{ inputs.lto_mode }}" --bbr "${{ inputs.enable_bbr }}"
           mkdir -p build-reports
           EXTRA_ARGS=()
@@ -413,7 +472,7 @@ jobs:
 
           # Record the exact kernel diff and inspectable symbol addresses, not the entire vmlinux.
           if [[ "$PROFILE" != baseline ]]; then
-            git -C kernel diff "$KERNEL_SHA" -- kernel/power/ arch/arm64/lib/clear_page.S drivers/android/binder.c drivers/android/binder_alloc.c drivers/base/power/wakeup.c | sha256sum > dist/candidate-diff.sha256
+            git -C kernel diff "$KERNEL_SHA" -- kernel/power/ arch/arm64/lib/clear_page.S drivers/android/binder.c drivers/android/binder_alloc.c drivers/base/power/wakeup.c mm/filemap.c | sha256sum > dist/candidate-diff.sha256
             awk '$3 == "clear_page" {print $1, $2, $3}' kernel/out/System.map > dist/clear-page.txt
           fi
           # Write reproducible build manifest & SHA256
@@ -421,7 +480,10 @@ jobs:
             echo "kernel_version=${KERNEL_VER}"
             echo "kernel_branch=${KERNEL_BRANCH}"
             echo "candidate=$PROFILE"
-            if [[ "$PROFILE" == s2idle-pending ]]; then
+            if [[ "$PROFILE" == reclaim-readaround ]]; then
+              echo "filemap_sha256=$(sha256sum kernel/mm/filemap.c | cut -d' ' -f1)"
+            fi
+            if [[ "$PROFILE" == s2idle-pending || "$PROFILE" == reclaim-readaround ]]; then
               echo "suspend_sha256=$(sha256sum kernel/kernel/power/suspend.c | cut -d' ' -f1)"
             fi
             if [[ "$PROFILE" == binder-alloc ]]; then
@@ -450,6 +512,11 @@ jobs:
             proof=$(python3 -B -c 'from scripts.mayfly_candidate import PROOF_FILES; import sys; print(PROOF_FILES[sys.argv[1]])' "$PROFILE")
             cp "kernel/out/$proof" dist/
             (cd dist && sha256sum "$proof" >> SHA256SUMS.txt)
+          fi
+          if [[ "$PROFILE" == reclaim-readaround ]]; then
+            cp kernel/out/filemap-{symbols,proof}.txt dist/
+            (cd dist && sha256sum filemap-{symbols,proof}.txt abi-gate.txt module-ownership.txt >> SHA256SUMS.txt)
+            python3 -B scripts/release_gate.py --release dist/Image
           fi
           cat dist/build-info.txt
           cat dist/SHA256SUMS.txt

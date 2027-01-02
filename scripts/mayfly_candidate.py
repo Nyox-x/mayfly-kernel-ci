@@ -10,7 +10,12 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parents[1]
 KERNEL = "c8a438af4960ec4e41c6d5f6eb442f5d2d0cd1f0"
-PROFILES = ("baseline", "stock-control", "binder-alloc", "s2idle-pending")
+MMAP = "reclaim-readaround"
+FILEMAP = "mm/filemap.c"
+MMAP_BASE = "0ea1f149625997386f092b0d5f55b4fbfee0ae9c599653c1e25a1d0ccac33757"
+MMAP_SHA = "ab934c1b05fd4e6dddba7a120a6d34d2ce9abf80cd97a2d836bbb19514ea3c44"
+MMAP_PATCH = "c97dea699ee4188dea2ea1cc2a7fbc0b3d3255179989d40257128039d65d9fed"
+PROFILES = ("baseline", "stock-control", "binder-alloc", "s2idle-pending", MMAP)
 WAKEUP = "drivers/base/power/wakeup.c"
 WAKEUP_ORIGINAL = "53106ef41a790a27cd9822fe8a24b98c520981274a7e378f3ccbaeb461452380"
 BINDER = "drivers/android/binder.c"
@@ -71,7 +76,40 @@ def inputs(source, profile):
             raise ValueError(f"unreviewed {name} for {profile}")
 
 
+def readaround(source, write):
+    # The reference build includes the s2idle early return. Validate both
+    # source states before changing anything in the disposable checkout.
+    reference = prepare(source, "s2idle-pending")
+    path = source / FILEMAP
+    patch = normalized(ROOT / "patches/reclaim-readaround.patch")
+    if sha256(patch).hexdigest() != MMAP_PATCH or path.is_symlink():
+        raise ValueError("readaround patch or path changed")
+    data = normalized(path)
+    digest = sha256(data).hexdigest()
+    if digest == MMAP_SHA and reference == "already applied":
+        return "already applied"
+    if digest != MMAP_BASE or reference != "dry run passed":
+        raise ValueError("unexpected or partially applied kernel candidate")
+    with tempfile.TemporaryDirectory() as td:
+        staged = Path(td) / FILEMAP
+        staged.parent.mkdir(parents=True)
+        staged.write_bytes(data)
+        subprocess.run(["git", "-c", "core.autocrlf=false", "apply", "--whitespace=error-all", "-"],
+                       cwd=td, input=patch, check=True)
+        result = staged.read_bytes()
+    if sha256(result).hexdigest() != MMAP_SHA:
+        raise ValueError("wrong readaround output")
+    if write:
+        if normalized(path) != data:
+            raise ValueError("filemap changed during preflight")
+        prepare(source, "s2idle-pending", True)
+        path.write_bytes(result)
+    return "applied" if write else "dry run passed"
+
+
 def prepare(source, profile, write=False):
+    if profile == MMAP:
+        return readaround(source, write)
     if profile == "baseline":
         return "baseline"
     if profile not in PROFILES:
@@ -125,8 +163,11 @@ def check_image(profile, image, evidence):
     data = image.read_bytes()
     if b"mayfly_sleep" in data or b"cycles=%llu entries=%llu entered=%llu slept=%llu " in data:
         raise ValueError("mixed sleep experiment")
+    if profile == MMAP and sha256(data).hexdigest() == "1b2daf58acc1e64093eb8d59a40ffd0ec8bd34f67180701cfa72d862449593a7":
+        raise ValueError("reference Image cannot be used as the readaround candidate")
+    reference = "s2idle-pending" if profile == MMAP else profile
     for selected, (_, _, _, marker) in TESTS.items():
-        if (marker in data) != (selected == profile):
+        if (marker in data) != (selected == reference):
             raise ValueError(f"unexpected {selected} marker")
     if not evidence.is_file() or evidence.read_text() != sha256(data).hexdigest() + "\n":
         raise ValueError("Image lost its link to the checked ELF")
