@@ -1,0 +1,100 @@
+--- a/mm/filemap.c
++++ b/mm/filemap.c
+@@ -37,6 +37,7 @@
+ #include <linux/memcontrol.h>
+ #include <linux/cleancache.h>
+ #include <linux/shmem_fs.h>
++#include <linux/sizes.h>
+ #include <linux/rmap.h>
+ #include <linux/delayacct.h>
+ #include <linux/psi.h>
+@@ -2635,6 +2636,41 @@
+ 
+ 
+ /*
++ * Large read-around windows can refill recently reclaimed file cache
++ * on scattered faults. Keep the first window, nearby streams and code
++ * mappings intact. The lockless samples below are hints for I/O only.
++ */
++static bool mmap_isolated_miss(struct vm_fault *vmf,
++			       struct address_space *mapping, unsigned int max_pages)
++{
++	struct file_ra_state *ra = &vmf->vma->vm_file->f_ra;
++	pgoff_t index = vmf->pgoff, start;
++	unsigned int size;
++	void *next;
++
++	if (max_pages <= (SZ_256K >> PAGE_SHIFT) ||
++	    vmf->vma->vm_flags & (VM_EXEC | VM_HUGEPAGE) ||
++	    READ_ONCE(mapping->nrexceptional) < max_pages ||
++	    IS_DAX(mapping->host) || shmem_mapping(mapping))
++		return false;
++
++	size = READ_ONCE(ra->size);
++	if (!size)
++		return false;
++	start = READ_ONCE(ra->start);
++	if (index < start) {
++		if (start - index <= max_pages)
++			return false;
++	} else if (index - start <= (pgoff_t)size + max_pages) {
++		return false;
++	}
++
++	/* Do not trim a descending stream interleaved with another reader. */
++	next = xa_load(&mapping->i_pages, index + 1);
++	return !next || xa_is_value(next);
++}
++
++/*
+  * Synchronous readahead happens when we don't even find a page in the page
+  * cache at all.  We don't want to perform IO under the mmap sem, so if we have
+  * to drop the mmap sem we return the file that was pinned in order for us to do
+@@ -2648,17 +2684,18 @@
+ 	struct address_space *mapping = file->f_mapping;
+ 	DEFINE_READAHEAD(ractl, file, mapping, vmf->pgoff);
+ 	struct file *fpin = NULL;
+-	unsigned int mmap_miss;
++	unsigned int mmap_miss, pages, behind;
++	unsigned int max_pages = READ_ONCE(ra->ra_pages);
+ 
+ 	/* If we don't want any read-ahead, don't bother */
+ 	if (vmf->vma->vm_flags & VM_RAND_READ)
+ 		return fpin;
+-	if (!ra->ra_pages)
++	if (!max_pages)
+ 		return fpin;
+ 
+ 	if (vmf->vma->vm_flags & VM_SEQ_READ) {
+ 		fpin = maybe_unlock_mmap_for_io(vmf, fpin);
+-		page_cache_sync_ra(&ractl, ra, ra->ra_pages);
++		page_cache_sync_ra(&ractl, ra, max_pages);
+ 		return fpin;
+ 	}
+ 
+@@ -2674,14 +2711,18 @@
+ 	if (mmap_miss > MMAP_LOTSAMISS)
+ 		return fpin;
+ 
+-	/*
+-	 * mmap read-around
+-	 */
++	pages = max_pages;
++	behind = pages / 2;
++	if (mmap_isolated_miss(vmf, mapping, max_pages)) {
++		/* Keep a 64 KiB look-behind and the async restart marker. */
++		pages = SZ_256K >> PAGE_SHIFT;
++		behind = pages / 4;
++	}
+ 	fpin = maybe_unlock_mmap_for_io(vmf, fpin);
+-	ra->start = max_t(long, 0, vmf->pgoff - ra->ra_pages / 2);
+-	ra->size = ra->ra_pages;
+-	ra->async_size = ra->ra_pages / 4;
+-	trace_android_vh_tune_mmap_readaround(ra->ra_pages, vmf->pgoff,
++	ra->start = max_t(long, 0, vmf->pgoff - behind);
++	ra->size = pages;
++	ra->async_size = pages / 4;
++	trace_android_vh_tune_mmap_readaround(max_pages, vmf->pgoff,
+ 			&ra->start, &ra->size, &ra->async_size);
+ 	ractl._index = ra->start;
+ 	do_page_cache_ra(&ractl, ra->size, ra->async_size);

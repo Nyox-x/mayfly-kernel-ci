@@ -46,16 +46,33 @@ def check_image(image, raw):
 
 
 def check_profile(manifest, raw):
-    from mayfly_candidate import ALLOC_SHA, IDLE_SHA, check_features
+    from mayfly_candidate import ALLOC_SHA, IDLE_SHA, MMAP, MMAP_SHA, check_features
     profile = manifest.get("candidate", "baseline")
     check_features(profile, raw)
     expected = {"binder-alloc": {"binder_alloc_sha256": ALLOC_SHA},
-                "s2idle-pending": {"suspend_sha256": IDLE_SHA}}.get(profile, {})
+                "s2idle-pending": {"suspend_sha256": IDLE_SHA},
+                MMAP: {"suspend_sha256": IDLE_SHA, "filemap_sha256": MMAP_SHA}}.get(profile, {})
     fields = ("binder_alloc_sha256", "suspend_sha256", "binder_sha256",
-              "wakeup_sha256", "wakeup_reason_sha256")
+              "wakeup_sha256", "wakeup_reason_sha256", "filemap_sha256")
     require({k: manifest[k] for k in fields if k in manifest} == expected,
             "candidate source mismatch")
     return profile
+
+
+def check_package(d, sums):
+    """Require exactly one archive of this build with the same raw Image."""
+    from zipfile import BadZipFile, ZipFile
+    archives = list(d.glob("mayfly-*.zip"))
+    require(len(archives) == 1, "missing or ambiguous kernel archive")
+    package = archives[0]
+    require(sha256(package.read_bytes()).hexdigest() == sums[package.name], "archive checksum")
+    try:
+        with ZipFile(package) as z:
+            require(z.namelist().count("Image") == 1, "missing or ambiguous Image in archive")
+            require(z.getinfo("Image").file_size == (d / "Image").stat().st_size and
+                    sha256(z.read("Image")).hexdigest() == sums["Image"], "archive Image mismatch")
+    except BadZipFile as exc:
+        raise ValueError("invalid archive") from exc
 
 
 def check_release(path):
@@ -85,6 +102,29 @@ def check_release(path):
             require(sha256(evidence.read_bytes()).hexdigest() == sums[evidence.name],
                     "linked image report checksum mismatch")
         check_candidate(profile, path, evidence)
+        if profile == "reclaim-readaround":
+            require(manifest["ksun_sha"] == "4ac6918b1d2c" and
+                    manifest["susfs_base_sha"] == "fecbf967f1aa" and
+                    manifest["susfs_cherry_picks"] == "c295ff24c310,08cbf196246b,2e6b9936e3ab",
+                    "input revisions differ from reference")
+            require(sums["built.config"] == "bf41c6bc7b0ceac8a5d090a8371535705b8c9f5f53595c8ca2b75605c22ce7f6",
+                    "unexpected config")
+            from mayfly_candidate import MMAP_SHA
+            proof_lines = (d / "filemap-proof.txt").read_text().splitlines()
+            require(len(proof_lines) == 4, "missing or duplicate filemap proof")
+            proof = {name: value for value, name in (line.split() for line in proof_lines)}
+            require(set(proof) == {"mm/filemap.c", "out/mm/filemap.o", "out/vmlinux",
+                                   "out/arch/arm64/boot/Image"} and
+                    proof["mm/filemap.c"] == MMAP_SHA and
+                    proof["out/arch/arm64/boot/Image"] == sums["Image"] and
+                    all(len(digest) == 64 and all(c in "0123456789abcdef" for c in digest)
+                        for digest in proof.values()), "filemap build evidence mismatch")
+            require("filemap_fault" in (d / "filemap-symbols.txt").read_text(),
+                    "missing linked filemap symbol")
+            check_package(d, sums)
+            for name in ("filemap-symbols.txt", "filemap-proof.txt", "abi-gate.txt", "module-ownership.txt"):
+                require(sha256((d / name).read_bytes()).hexdigest() == sums[name],
+                        "missing or altered readaround evidence")
     require(manifest["config_sha256"] == sums["built.config"], "manifest config hash mismatch")
     require(manifest["mayfly_fragments"] == "true" and manifest["lto_mode"] == "full",
             "daily use requires mayfly fragments and Full LTO")

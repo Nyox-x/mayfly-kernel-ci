@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       candidate:
-        description: "stock-control and both single-change candidates require pfifo_fast and the pinned kernel."
+        description: "Non-baseline builds use the pinned kernel. reclaim-readaround retains the s2idle fix."
         type: choice
         default: baseline
         required: true
@@ -13,6 +13,7 @@ on:
           - stock-control
           - binder-alloc
           - s2idle-pending
+          - reclaim-readaround
       kernel_branch:
         description: "LineageOS android_kernel_xiaomi_sm8450 branch"
         required: true
@@ -81,7 +82,7 @@ jobs:
       - name: Check baseline and run offline tests before preparing the runner
         run: |
           set -euo pipefail
-          [[ "$PROFILE" =~ ^(baseline|stock-control|binder-alloc|s2idle-pending)$ ]]
+          [[ "$PROFILE" =~ ^(baseline|stock-control|binder-alloc|s2idle-pending|reclaim-readaround)$ ]]
           [[ "$LOCAL_SUFFIX" =~ ^[a-zA-Z0-9._-]{0,48}$ ]]
           git check-ref-format --branch "$KERNEL_BRANCH" >/dev/null
           if [[ "$PROFILE" != baseline ]]; then
@@ -166,7 +167,14 @@ jobs:
           git config --global user.email "github-actions[bot]@users.noreply.github.com"
 
           # 1. Clone pershoot/KernelSU-Next (dev-susfs already carries SUSFS glue for KSU-Next uapi v6)
-          git clone --depth=1 -b dev-susfs https://github.com/pershoot/KernelSU-Next.git KernelSU-Next
+          if [[ "$PROFILE" == reclaim-readaround ]]; then
+            git init -q KernelSU-Next
+            git -C KernelSU-Next remote add origin https://github.com/pershoot/KernelSU-Next.git
+            git -C KernelSU-Next fetch --depth=1 origin 4ac6918b1d2c06312cc7910e6625ac9acf64c96f
+            git -C KernelSU-Next checkout --detach FETCH_HEAD
+          else
+            git clone --depth=1 -b dev-susfs https://github.com/pershoot/KernelSU-Next.git KernelSU-Next
+          fi
           echo "KSUN_SHA=$(git -C KernelSU-Next rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
           ln -sfn ../../KernelSU-Next/kernel kernel/drivers/kernelsu
           grep -q "kernelsu" kernel/drivers/Makefile || printf '\nobj-$(CONFIG_KSU) += kernelsu/\n' >> kernel/drivers/Makefile
@@ -175,6 +183,9 @@ jobs:
           # 2. Clone simonpunk/susfs4ksu (gki-android12-5.10) + verified pershoot coexistence fixes
           git clone -b gki-android12-5.10 https://gitlab.com/simonpunk/susfs4ksu.git susfs4ksu
           cd susfs4ksu
+          if [[ "$PROFILE" == reclaim-readaround ]]; then
+            git checkout --detach fecbf967f1aa60b90adc8237ab79a615f603f578
+          fi
           echo "SUSFS_BASE_SHA=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_ENV"
           git fetch https://gitlab.com/pershoot/susfs4ksu.git \
             c295ff24c3108934d1ed800510d62a8724ee2925 \
@@ -318,6 +329,10 @@ jobs:
           export PATH="$HOME/toolchain/clang-r596125/bin:$PATH"
           export LD_LIBRARY_PATH="$HOME/toolchain/clang-r596125/lib:$HOME/toolchain/clang-r596125/lib64:${LD_LIBRARY_PATH:-}"
           cd kernel
+          if [[ "$PROFILE" == reclaim-readaround ]]; then
+            test "$(sha256sum out/.config | cut -d' ' -f1)" = bf41c6bc7b0ceac8a5d090a8371535705b8c9f5f53595c8ca2b75605c22ce7f6
+            test "$(sha256sum mm/filemap.c | cut -d' ' -f1)" = bf86acbc74e5cb1596786878337fcea73326ee88ace5fc6d8a5d72fe4df750a8
+          fi
           python3 -B ../scripts/observe_build.py -- make -j"$(nproc)" \
             O=out \
             ARCH=arm64 \
@@ -339,6 +354,13 @@ jobs:
             export LD_LIBRARY_PATH="$HOME/toolchain/clang-r596125/lib:$HOME/toolchain/clang-r596125/lib64:${LD_LIBRARY_PATH:-}"
           fi
           python3 -B scripts/mayfly_candidate.py "$PROFILE" kernel --post-build
+          if [[ "$PROFILE" == reclaim-readaround ]]; then
+            cd kernel
+            llvm-nm -nS --defined-only out/vmlinux | awk '$4 ~ /^(_text$|filemap_fault|filemap_map_pages|mmap_isolated_miss|do_sync_mmap_readahead)/' > out/filemap-symbols.txt
+            grep -q 'filemap_fault' out/filemap-symbols.txt
+            sha256sum mm/filemap.c out/mm/filemap.o out/vmlinux out/arch/arm64/boot/Image > out/filemap-proof.txt
+            cd ..
+          fi
           python3 scripts/release_gate.py --config kernel/out/.config --image kernel/out/arch/arm64/boot/Image --qdisc "${{ inputs.default_qdisc }}" --lto "${{ inputs.lto_mode }}" --bbr "${{ inputs.enable_bbr }}"
           mkdir -p build-reports
           EXTRA_ARGS=()
@@ -413,7 +435,7 @@ jobs:
 
           # Record the exact kernel diff and inspectable symbol addresses, not the entire vmlinux.
           if [[ "$PROFILE" != baseline ]]; then
-            git -C kernel diff "$KERNEL_SHA" -- kernel/power/ arch/arm64/lib/clear_page.S drivers/android/binder.c drivers/android/binder_alloc.c drivers/base/power/wakeup.c | sha256sum > dist/candidate-diff.sha256
+            git -C kernel diff "$KERNEL_SHA" -- kernel/power/ arch/arm64/lib/clear_page.S drivers/android/binder.c drivers/android/binder_alloc.c drivers/base/power/wakeup.c mm/filemap.c | sha256sum > dist/candidate-diff.sha256
             awk '$3 == "clear_page" {print $1, $2, $3}' kernel/out/System.map > dist/clear-page.txt
           fi
           # Write reproducible build manifest & SHA256
@@ -421,7 +443,10 @@ jobs:
             echo "kernel_version=${KERNEL_VER}"
             echo "kernel_branch=${KERNEL_BRANCH}"
             echo "candidate=$PROFILE"
-            if [[ "$PROFILE" == s2idle-pending ]]; then
+            if [[ "$PROFILE" == reclaim-readaround ]]; then
+              echo "filemap_sha256=$(sha256sum kernel/mm/filemap.c | cut -d' ' -f1)"
+            fi
+            if [[ "$PROFILE" == s2idle-pending || "$PROFILE" == reclaim-readaround ]]; then
               echo "suspend_sha256=$(sha256sum kernel/kernel/power/suspend.c | cut -d' ' -f1)"
             fi
             if [[ "$PROFILE" == binder-alloc ]]; then
@@ -450,6 +475,11 @@ jobs:
             proof=$(python3 -B -c 'from scripts.mayfly_candidate import PROOF_FILES; import sys; print(PROOF_FILES[sys.argv[1]])' "$PROFILE")
             cp "kernel/out/$proof" dist/
             (cd dist && sha256sum "$proof" >> SHA256SUMS.txt)
+          fi
+          if [[ "$PROFILE" == reclaim-readaround ]]; then
+            cp kernel/out/filemap-{symbols,proof}.txt dist/
+            (cd dist && sha256sum filemap-{symbols,proof}.txt abi-gate.txt module-ownership.txt >> SHA256SUMS.txt)
+            python3 -B scripts/release_gate.py --release dist/Image
           fi
           cat dist/build-info.txt
           cat dist/SHA256SUMS.txt

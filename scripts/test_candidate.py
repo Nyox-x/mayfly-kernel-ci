@@ -1,7 +1,8 @@
 import hashlib, tempfile, unittest
 from pathlib import Path
 from mayfly_candidate import IDLE_SHA, ALLOC_SHA, IDLE_MARKER, ALLOC_MARKER, check_image, prepare
-from release_gate import check_profile
+from mayfly_candidate import MMAP, MMAP_SHA, MMAP_PATCH, ROOT, normalized
+from release_gate import check_package, check_profile
 
 REQUIRED = (
     b"CONFIG_PRINTK=y", b"CONFIG_SUSPEND=y", b"CONFIG_SUSPEND_FREEZER=y",
@@ -27,6 +28,38 @@ class TestCandidate(unittest.TestCase):
             with self.subTest(candidate=name):
                 self.assertEqual(check_profile(manifest, b"" if name == "baseline" else RAW), name)
         self.assertEqual(prepare(Path("."), "baseline"), "baseline")
+
+    def test_readaround_manifest(self):
+        pair = {"candidate": MMAP, "filemap_sha256": MMAP_SHA, "suspend_sha256": IDLE_SHA}
+        self.assertEqual(check_profile(pair, RAW), MMAP)
+        for field in ("suspend_sha256", "filemap_sha256"):
+            with self.assertRaises(ValueError):
+                check_profile({**pair, field: "c" * 64}, RAW)
+        with self.assertRaises(ValueError):
+            check_profile({**pair, "candidate": "s2idle-pending"}, RAW)
+
+    def test_archive_image(self):
+        from zipfile import ZipFile
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            z = root / "mayfly-test.zip"
+            (root / "Image").write_bytes(b"verified")
+            sums = {"Image": hashlib.sha256(b"verified").hexdigest()}
+            for name, content in (("Image", b"verified"), ("Image", b"mismatch"), ("other", b"verified")):
+                with ZipFile(z, "w") as f:
+                    f.writestr(name, content)
+                sums[z.name] = hashlib.sha256(z.read_bytes()).hexdigest()
+                if name == "Image" and content == b"verified":
+                    check_package(root, sums)
+                else:
+                    with self.assertRaises(ValueError):
+                        check_package(root, sums)
+
+    def test_readaround_source(self):
+        patch = normalized(ROOT / "patches/reclaim-readaround.patch")
+        self.assertEqual(hashlib.sha256(patch).hexdigest(), MMAP_PATCH)
+        self.assertTrue(patch.startswith(b"--- a/mm/filemap.c\n+++ b/mm/filemap.c\n"))
+        self.assertEqual(patch.count(b"\n+++ "), 1)
 
     def test_profile_rejects(self):
         bad = (
