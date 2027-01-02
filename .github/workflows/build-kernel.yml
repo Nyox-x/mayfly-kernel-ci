@@ -125,10 +125,10 @@ jobs:
           remove_packages_one_command: true
           remove_folders: "/usr/share/swift /usr/share/miniconda /usr/local/lib/node_modules /usr/local/share/chromium /usr/local/share/powershell"
 
-      - name: Add 16 GB swap for Clang Full LTO
+      - name: Add 32 GB swap for Clang Full LTO
         uses: pierotofy/set-swap-space@master
         with:
-          swap-size-gb: 16
+          swap-size-gb: 32
 
       - name: Install host build dependencies
         run: |
@@ -319,43 +319,6 @@ jobs:
           if [ "${{ inputs.use_mayfly_fragments }}" = "true" ]; then
             ! grep -q '^CONFIG_DEBUG_FS=y$' out/.config || { echo "::error::CONFIG_DEBUG_FS should be disabled via vendor/debugfs.config!" >&2; exit 1; }
           fi
-
-      - name: Buffer link pressure with compressed swap on the temporary runner
-        if: inputs.candidate == 'reclaim-readaround'
-        run: |
-          set -euo pipefail
-          # Only touch this newly allocated GitHub-hosted VM, never a user's machine.
-          [[ "$GITHUB_ACTIONS" == true && "$RUNNER_ENVIRONMENT" == github-hosted && "$RUNNER_OS" == Linux ]]
-          awk '/^SwapTotal:/ {ok=$2>=15*1024*1024} END {exit !ok}' /proc/meminfo
-          params=/sys/module/zswap/parameters
-          if [[ -r "$params/enabled" && -r "$params/max_pool_percent" ]]; then
-            current=$(cat "$params/max_pool_percent")
-            if [[ "$current" =~ ^[0-9]+$ ]] && (( current > 0 && current <= 25 )); then
-              if ! grep -Eiq '^(1|y)$' "$params/enabled"; then
-                echo 1 | sudo tee "$params/enabled" >/dev/null
-              fi
-              grep -Eiq '^(1|y)$' "$params/enabled"
-              echo "zswap enabled on CI VM, max pool $current%"
-            else
-              echo "::warning::zswap max_pool_percent=$current out of bounds; continuing with 16 GiB swap"
-            fi
-          elif [[ ! -e /sys/block/zram0 ]] && sudo modprobe -n zram 2>/dev/null; then
-            # Keep the existing swap as a lower-priority backing store.
-            sudo modprobe zram num_devices=1
-            test -b /dev/zram0
-            test "$(cat /sys/block/zram0/disksize)" = 0
-            if ! grep -q '^/dev/zram0 ' /proc/swaps; then
-              sudo zramctl --size 6G /dev/zram0
-              test "$(cat /sys/block/zram0/disksize)" = 6442450944
-              sudo mkswap /dev/zram0
-              sudo swapon --priority 100 /dev/zram0
-              awk '$1=="/dev/zram0" && $5==100 {ok=1} END {exit !ok}' /proc/swaps
-              echo 'Added a new, higher-priority 6 GiB compressed swap device to the CI VM'
-            fi
-          else
-            echo '::warning::Neither zswap nor zram available on this VM; proceeding with 16 GiB swap'
-          fi
-          awk '/^MemTotal:|^SwapTotal:|^SwapFree:/' /proc/meminfo
 
       - name: Compile 5.10 GKI Image & check Module.symvers
         env:
